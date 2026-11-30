@@ -46,9 +46,11 @@ try:
 except ImportError:
     pass  # python-dotenv not installed; fall back to manual env vars
 
-PROJECT_DIR  = r"C:\lean\MyMathlibProject"
-CANDIDATES   = r"C:\lean\MyMathlibProject\problems\candidates.jsonl"
-LOG_BASE_DIR = r"C:\lean\logs"
+_REPO_ROOT   = Path(__file__).resolve().parent
+PROJECT_DIR  = str(_REPO_ROOT / "MyMathlibProject")
+CANDIDATES   = str(_REPO_ROOT / "MyMathlibProject" / "problems" / "candidates.jsonl")
+# On the cluster, LEAN_LOG_DIR points this at /data_scratch/agentic/logs.
+LOG_BASE_DIR = os.environ.get("LEAN_LOG_DIR", str(_REPO_ROOT / "logs"))
 # Qwen 2.5 over an OpenAI-compatible endpoint. Override per-run with --model, or
 # globally with QWEN_MODEL; see harness/lean_agent.py for the env vars.
 DEFAULT_MODEL      = os.environ.get("QWEN_MODEL", "qwen2.5-72b-instruct")

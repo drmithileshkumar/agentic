@@ -1,0 +1,4 @@
+nohup: ignoring input
+Phase 0  output: C:\lean\logs/phase0_20261020_235758
+[provider] NVIDIA NIM  model=nvidia/nemotron-3-ultra-550b-a55b
+ERROR: candidates.jsonl not found at C:\lean\MyMathlibProject\problems\candidates.jsonl

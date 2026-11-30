@@ -23,3 +23,10 @@ logs/
 # Orphaned prototype repos -- not part of the harness
 agentic/
 agentic_new/
+
+# HPC environment -- rebuildable, too large or machine-specific to version
+hpc-venv/
+*.sif
+*.lock
+C:*
+.claude/settings.local.json

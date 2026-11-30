@@ -1,0 +1,10 @@
+#!/bin/bash
+#PBS -N lake_build
+#PBS -q workq
+#PBS -l nodes=1:ppn=4
+#PBS -o ~/agentic/lake_build.out
+#PBS -e ~/agentic/lake_build.err
+
+cd ~/agentic/MyMathlibProject
+export PATH="$HOME/.elan/bin:$PATH"
+lake build 2>&1 | tee ~/agentic/lake_build_full.log
