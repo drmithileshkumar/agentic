@@ -1,0 +1,6 @@
+# Lake build output and fetched dependencies (rebuildable; ~3 GB)
+.lake/
+# Local backups and locks
+*.bak
+*.bak-*
+*.lock
