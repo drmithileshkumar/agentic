@@ -251,6 +251,41 @@ SORRY_POLICIES = ("reject", "allow")
 SORRY_TACTIC_MESSAGE = ("rejected before Lean: the tactic contains `sorry`/`admit`, "
                         "which admits the goal instead of proving it and cannot count as progress")
 
+# Tactics that make Lean look the lemma up, so that the step no longer shows
+# what the model knew. Refused only where an experiment asks for it.
+LIBRARY_SEARCH_RE = re.compile(
+    r"(?<![\w.])(?:(?:exact|apply|rw|rewrites?|have|observe|says)\?|(?:hint|rw_search|polyrith)\b)"
+    r"|#(?:loogle|leansearch|moogle|search|find)\b")
+LIBRARY_SEARCH_MESSAGE = ("rejected before Lean: library-search tactics such as `exact?` and "
+                          "`apply?` are not allowed here; name the lemma yourself")
+
+
+# The REPL often reports only the last thing that went wrong. `rw [no_such_lemma]`
+# gives "internal exception abortTactic", and `simp [no_such_lemma]` gives "`simp`
+# made no progress"; the name Lean could not find is not mentioned. See
+# _hidden_unknown_names.
+_NAMES_REPORTED_RE = re.compile(r"unknown (?:identifier|constant)|environment does not contain|<input>:", re.I)
+_NAME_RE = re.compile(r"(?<![\w.'✝])[^\W\d][\w'✝₀-₉]*(?:\.[^\W\d][\w'₀-₉]*)*")
+_BINDER_RE = re.compile(r"\b(?:have|let|set|obtain|intros?|rintro|rcases|cases|induction|with|fun|by_cases|"
+                        r"by_contra|suffices|show|ext|generalize|case|next)\b([^\n]*?)(?::=|=>|:|$|;|\n)|[∀∃λ∑∏]([^,\n]*),", re.M)
+
+
+def _library_names(tactic: str) -> list[str]:
+    """Names in *tactic* that read as library lemmas, in order.
+
+    A name counts if it is dotted or has an underscore, and neither it nor its
+    first part is introduced by the tactic itself.
+    """
+    text = re.sub(r"--[^\n]*", "", tactic)
+    bound = {n for m in _BINDER_RE.finditer(text) for n in _NAME_RE.findall(m.group(1) or m.group(2) or "")
+             if "." not in n}
+    out = []
+    for name in _NAME_RE.findall(text):
+        if ("." in name or "_" in name) and name.split(".")[0] not in bound | {"this"} \
+                and name not in TACTIC_KEYWORDS and name not in out:
+            out.append(name)
+    return out
+
 
 def _line_head(line: str) -> str:
     match = _HEAD_RE.match(line)
@@ -773,6 +808,11 @@ class LeanAgentHarness:
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     thinking: Optional[bool] = None
+    allow_library_search: bool = True
+    report_hidden_names: bool = False
+    # Called before every request to the model; a runner with several workers
+    # uses it to keep all of them under one rate limit.
+    before_call = None
     # Off for a harness built without __init__ (tests with a scripted server).
     recheck: bool = False
     _env: Optional[MathlibEnv] = None
@@ -793,7 +833,13 @@ class LeanAgentHarness:
         top_p:         Optional[float] = None,
         thinking:      Optional[bool] = None,
         recheck:       bool = True,
+        allow_library_search: bool = True,
+        report_hidden_names: bool = False,
+        before_call=None,
     ):
+        self.report_hidden_names = report_hidden_names
+        self.allow_library_search = allow_library_search
+        self.before_call = before_call
         self.top_p    = top_p
         self.thinking = thinking
         self.recheck  = recheck
@@ -1021,6 +1067,8 @@ class LeanAgentHarness:
             outcome, lean_messages, new_proof_state, new_goal, lean_call_count = (
                 self._apply_tactic(tactic, proof_state)
             )
+            if self.report_hidden_names and outcome == "error":
+                lean_messages = self._hidden_unknown_names(tactic, proof_state, lean_messages) + lean_messages
 
             # --- 2c. Log the step ----------------------------------------
             # Logged before history grows, so history_passed serialises as the
@@ -1286,6 +1334,8 @@ class LeanAgentHarness:
             nonlocal calls
             for retry in range(CONNECTIVITY_RETRIES + 1):
                 try:
+                    if self.before_call is not None:
+                        self.before_call()
                     resp = self._client.chat.completions.create(
                         model=self.model, max_tokens=self.max_tokens, messages=messages,
                         timeout=LLM_CALL_TIMEOUT_SECONDS, **sampling)
@@ -1389,6 +1439,8 @@ class LeanAgentHarness:
         # Refuse it here, before it costs a Lean call, and tell the model why.
         if self.sorry_policy == "reject" and _SORRY_RE.search(tactic):
             return "rejected", [SORRY_TACTIC_MESSAGE], None, None, 0
+        if not self.allow_library_search and LIBRARY_SEARCH_RE.search(tactic):
+            return "rejected", [LIBRARY_SEARCH_MESSAGE], None, None, 0
 
         # Build the request first: a validation failure here (e.g. an empty
         # tactic) never reaches the REPL, so it must not count as a Lean call.
@@ -1444,6 +1496,27 @@ class LeanAgentHarness:
                                         "the proof is not complete" % (status or "unknown")], None, None, 1
 
         return "advanced", messages, result.proof_state, result.goals[0], 1
+
+    def _hidden_unknown_names(self, tactic: str, proof_state, messages: list[str]) -> list[str]:
+        """Lean's "Unknown ..." messages for names the REPL's message left out.
+
+        Each candidate is given to Lean by itself with `exact @name`, against the
+        same goal, and Lean's own wording is kept. These extra calls are not
+        counted as Lean calls of the step.
+        """
+        if any(_NAMES_REPORTED_RE.search(m) for m in messages):
+            return []
+        found = []
+        for name in _library_names(tactic):
+            try:
+                resp = self._lean_run(ProofStep(tactic=f"exact @{name}", proof_state=proof_state), timeout=30)
+            except Exception:
+                self._ensure_server_alive()
+                break
+            texts = [resp.message] if isinstance(resp, LeanError) else [m.data for m in resp.messages or []]
+            found += [t for t in texts if t.lower().startswith(("unknown identifier", "unknown constant"))
+                      or "environment does not contain" in t]
+        return found
 
     def _make_result(self, proof_id: str, theorem: str, outcome: str, total_steps: int) -> ProofResult:
         return ProofResult(

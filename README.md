@@ -11,6 +11,7 @@ and machines can be compared.
 |---|---|
 | `benchmark/` | The Lean project and the problem manifest, `benchmark/problems/candidates.jsonl` (837 theorems: 310 Easy, 378 Medium, 149 Hard) |
 | `harness/` | The agent loop, logging, problem sampling and run record |
+| `experiments/01_baseline/` | Experiment 1: how to run it, its settings and its analysis |
 | `run_proofs.py` | Baseline: one tactic at a time |
 | `run_experiment.py` | Whole-proof generation and the sycophancy pipeline |
 | `analyze.py`, `classify_failures.py`, `history_analysis.py`, `analysis/` | Analysis of run directories |
