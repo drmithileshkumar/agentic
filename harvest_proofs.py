@@ -44,8 +44,8 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 
-LOG_ROOT = Path(r"C:\lean\logs")
-PROBLEMS_DIR = Path(r"C:\lean\MyMathlibProject\problems")
+LOG_ROOT = Path(__file__).resolve().parent / "logs"
+PROBLEMS_DIR = Path(__file__).resolve().parent / "benchmark" / "problems"
 MANIFEST = PROBLEMS_DIR / "candidates.jsonl"
 INDEX_MODULE = PROBLEMS_DIR / "Problems.lean"
 

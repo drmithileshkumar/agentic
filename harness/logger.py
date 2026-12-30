@@ -98,6 +98,11 @@ class ProofLogger:
         self.log_path = Path(log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.echo = echo
+        # Fields merged into every event this logger writes: the problem's
+        # id, name, tier and domain. Set by the harness per proof, so that
+        # analysis never has to guess a tier from a theorem's name, and a
+        # proof that fails elaboration (no start event) is still identified.
+        self.context: dict = {}
 
         # per-proof accumulators, keyed by proof_id
         self._tactic_outcomes: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -346,6 +351,8 @@ class ProofLogger:
     )
 
     def _write(self, event: dict) -> None:
+        for key, value in self.context.items():
+            event.setdefault(key, value)
         event["timestamp"] = datetime.now(timezone.utc).isoformat()
         line = self._encode(event)
         with self.log_path.open("a", encoding="utf-8") as f:

@@ -6,7 +6,7 @@ Usage
     from harness import BatchRunner
 
     runner = BatchRunner(
-        project_dir = r"C:\\lean\\MyMathlibProject",
+        project_dir = "benchmark",
         log_dir     = "logs/batch_001/",
         model       = "qwen2.5-72b-instruct",
         max_steps   = 10,
@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .lean_agent import DEFAULT_MODEL, DEFAULT_RETRY_DELAY, LeanAgentHarness, ProofResult
+from .problems import TIER_ORDER, Problem
 
 
 # Abort the whole batch after this many consecutive proofs end FAILED_LLM_ERROR.
@@ -67,7 +68,14 @@ class BatchRunner:
         echo:        bool = True,
         max_tokens:  int | None = None,
         retry_delay: float = DEFAULT_RETRY_DELAY,
+        sorry_policy: str = "reject",
+        temperature: float | None = None,
     ):
+        self.sorry_policy = sorry_policy
+        self.temperature  = temperature
+        # Problem metadata per attempted theorem, aligned with the results
+        # of the last run(); None for a bare theorem string.
+        self._metas: list[dict | None] = []
         self.project_dir = project_dir
         self.log_dir     = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -81,9 +89,13 @@ class BatchRunner:
 
     # ------------------------------------------------------------------
 
-    def run(self, theorems: list[str]) -> list[ProofResult]:
+    def run(self, theorems: list[str | Problem]) -> list[ProofResult]:
         """
         Attempt each theorem in *theorems* in order.
+
+        An item is either a Problem from the manifest, whose id, name, tier
+        and domain then go into every log event and into summary.json, or a
+        bare theorem string ending in `by sorry`.
 
         A single LeanServer is built up front and reused across all proofs, so
         the multi-minute `import Mathlib` is paid once per batch rather than
@@ -98,6 +110,7 @@ class BatchRunner:
         print(f"{'='*60}\n")
 
         results: list[ProofResult] = []
+        self._metas = []
 
         # Build the harness -- and with it the LeanServer -- exactly once. The
         # server's first command pays for `import Mathlib`, which takes minutes;
@@ -112,6 +125,8 @@ class BatchRunner:
             echo        = self.echo,
             max_tokens  = self.max_tokens,
             retry_delay = self.retry_delay,
+            sorry_policy = self.sorry_policy,
+            temperature  = self.temperature,
         )
         print(f"Lean server ready in {time.perf_counter() - t_boot:.1f}s\n")
 
@@ -120,13 +135,21 @@ class BatchRunner:
         # endpoint answered, so the streak resets.
         consecutive_llm_failures = 0
 
-        for idx, theorem in enumerate(theorems, start=1):
+        for idx, item in enumerate(theorems, start=1):
+            if isinstance(item, Problem):
+                theorem, meta = item.theorem, item.meta()
+            else:
+                theorem, meta = item, None
             log_path = self.log_dir / f"proof_{idx:04d}.jsonl"
             print(f"\n[{idx}/{total}] Starting proof {idx:04d}")
             print(f"  theorem: {theorem[:80]}{'...' if len(theorem) > 80 else ''}")
 
             t0     = time.perf_counter()
-            result = harness.prove(theorem, log_path=str(log_path))
+            if meta is None:
+                result = harness.prove(theorem, log_path=str(log_path))
+            else:
+                result = harness.prove(theorem, log_path=str(log_path), meta=meta)
+            self._metas.append(meta)
             elapsed = time.perf_counter() - t0
 
             results.append(result)
@@ -186,6 +209,21 @@ class BatchRunner:
             print(f"    {outcome:<20} {count}")
         print(f"{'='*60}\n")
 
+    def _meta_for(self, index: int) -> dict | None:
+        return self._metas[index] if index < len(self._metas) else None
+
+    def _by_tier(self, results: list[ProofResult]) -> dict:
+        """Attempted, proved and pass rate per tier, for manifest problems."""
+        out: dict[str, dict] = {}
+        for tier in TIER_ORDER:
+            outcomes = [r for i, r in enumerate(results)
+                        if (self._meta_for(i) or {}).get("tier") == tier]
+            if outcomes:
+                proved = sum(1 for r in outcomes if r.proved)
+                out[tier] = {"attempted": len(outcomes), "proved": proved,
+                             "pass_rate": proved / len(outcomes)}
+        return out
+
     def save_summary(self, results: list[ProofResult]) -> Path:
         """Write a machine-readable summary.json to log_dir."""
         total  = len(results)
@@ -208,8 +246,10 @@ class BatchRunner:
             "avg_lean_per_step":  sum(r.lean_calls_per_step for r in results) / total if total else 0,
             "avg_llm_per_step":   sum(r.llm_calls_per_step  for r in results) / total if total else 0,
             "tactic_outcomes":    dict(all_outcomes),
+            "by_tier":            self._by_tier(results),
             "per_proof": [
                 {
+                    **(self._meta_for(i) or {}),
                     "proof_id":        r.proof_id,
                     "theorem":         r.theorem[:120],
                     "outcome":         r.outcome,
@@ -220,7 +260,7 @@ class BatchRunner:
                     "llm_per_step":    r.llm_calls_per_step,
                     "tactic_outcomes": r.tactic_outcomes,
                 }
-                for r in results
+                for i, r in enumerate(results)
             ],
         }
 

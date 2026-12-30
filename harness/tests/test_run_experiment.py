@@ -99,8 +99,12 @@ def run():
     allc = rx.load_candidates(str(cands), "All", None)
     check("All keeps every non-empty statement", [c["id"] for c in allc] == ["e1", "m1", "e2", "h1"])
     check("full theorem built", allc[0]["theorem"] == "import Mathlib\n\ntheorem n1 : True := by sorry")
-    easy = rx.load_candidates(str(cands), "Easy", 1)
-    check("Easy + limit 1", [c["id"] for c in easy] == ["e1"], easy)
+    easy = rx.load_candidates(str(cands), "Easy", 1, mode="first")
+    check("Easy + limit 1, file order", [c["id"] for c in easy] == ["e1"], easy)
+    drawn = rx.load_candidates(str(cands), "Easy", 1, seed=3)
+    check("Easy + limit 1, seeded draw is one Easy problem and repeatable",
+          len(drawn) == 1 and drawn[0]["tier"] == "E"
+          and drawn == rx.load_candidates(str(cands), "Easy", 1, seed=3), drawn)
     check("Hard", [c["id"] for c in rx.load_candidates(str(cands), "Hard", None)] == ["h1"])
 
     print("Case 2: parse_args")

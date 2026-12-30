@@ -250,7 +250,7 @@ def run():
     check("llm_calls == 3", out["llm_calls"] == 3, out["llm_calls"])
 
     print("Case 5c: connectivity errors are retried in place and not counted")
-    conn = openai.APIConnectionError(request=None)
+    conn = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
     agent, llm, lean, log = make_agent(tmp, "conn", [conn, conn, "omega"], [FakeCmdResp()])
     waits = []
     agent._sleep = lambda s: waits.append(s)

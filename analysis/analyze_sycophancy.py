@@ -34,7 +34,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DEFAULT_CANDIDATES = r"C:\lean\MyMathlibProject\problems\candidates.jsonl"
+DEFAULT_CANDIDATES = str(Path(__file__).resolve().parents[1] / "benchmark" / "problems" / "candidates.jsonl")
 
 # z for a two-sided 95% interval. Hard-coded so scipy is not needed.
 Z_95 = 1.959963984540054

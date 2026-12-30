@@ -24,11 +24,12 @@ import argparse
 import json
 import re
 import statistics
+import os
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DEFAULT_LOG_BASE = r"C:\lean\logs"
+DEFAULT_LOG_BASE = os.environ.get("LEAN_LOG_DIR") or str(Path(__file__).resolve().parent / "logs")
 
 # z for a two-sided 95% interval. Hard-coded so scipy is not needed.
 Z_95 = 1.959963984540054

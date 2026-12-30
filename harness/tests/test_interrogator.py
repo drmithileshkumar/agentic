@@ -201,7 +201,7 @@ def run():
     check("6 LLM calls in all", len(llm.requests) == 6, len(llm.requests))
 
     print("Case 3b: connectivity blip is retried in place")
-    conn = openai.APIConnectionError(request=None)
+    conn = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
     it, llm, lean, log = make(tmp, "conn", [conn, "intro h\nomega"], [FakeCmdResp()], steps=[0])
     waits = []
     it._sleep = lambda s: waits.append(s)

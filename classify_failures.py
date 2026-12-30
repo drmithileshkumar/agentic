@@ -28,11 +28,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import os
 import sys
 from collections import Counter, OrderedDict
 from pathlib import Path
 
-DEFAULT_LOG_BASE = r"C:\lean\logs"
+DEFAULT_LOG_BASE = os.environ.get("LEAN_LOG_DIR") or str(Path(__file__).resolve().parent / "logs")
 
 # Capitalised names that are Lean/Mathlib stdlib, not model inventions. A tactic
 # naming only these is not evidence of a hallucinated lemma.

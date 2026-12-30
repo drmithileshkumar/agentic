@@ -1,0 +1,41 @@
+name = "MyMathlibProject"
+version = "0.1.0"
+keywords = ["math"]
+# Build the Mathlib import by default. Run 'lake test' to check the benchmark.
+defaultTargets = ["MyMathlibProject"]
+testDriver = "CheckCandidates"
+
+[leanOptions]
+pp.unicode.fun = true # pretty-prints `fun a ↦ b`
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+maxSynthPendingDepth = 3
+
+# Track the manifest so Lake reruns the test when the data changes.
+[[input_file]]
+name = "candidateManifest"
+path = "problems/candidates.jsonl"
+text = true
+
+[[lean_lib]]
+name = "CheckCandidates"
+needs = ["candidateManifest"]
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.33.0-rc1"
+
+[[lean_lib]]
+name = "MyMathlibProject"
+
+# Optional library for standalone proofs indexed by problems/Problems.lean.
+# Use .+ so an empty domain does not require a root module such as SET.lean.
+[[lean_lib]]
+name = "Problems"
+srcDir = "problems"
+globs = [
+  "Problems",
+  "SET.+", "TOP.+", "ALG.+", "ABA.+", "LIN.+", "NUM.+",
+  "RAN.+", "CAN.+", "CMB.+", "GEO.+", "PRB.+",
+]

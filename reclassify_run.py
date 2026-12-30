@@ -32,10 +32,11 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import os
 import sys
 from pathlib import Path
 
-DEFAULT_LOG_BASE = r"C:\lean\logs"
+DEFAULT_LOG_BASE = os.environ.get("LEAN_LOG_DIR") or str(Path(__file__).resolve().parent / "logs")
 
 # Kept in sync with harness.lean_agent.LEAN_FAILURE_KEYWORDS. Imported from
 # there when the harness is importable, so the two cannot drift; the literal

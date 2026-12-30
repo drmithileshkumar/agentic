@@ -55,7 +55,7 @@ Usage
     from harness import LeanAgentHarness
 
     harness = LeanAgentHarness(
-        project_dir=r"C:\\lean\\MyMathlibProject",
+        project_dir="benchmark",
         log_path="logs/run.jsonl",
         model="qwen2.5-72b-instruct",
         max_steps=10,
@@ -223,6 +223,12 @@ _HEAD_RE = re.compile(r"^[A-Za-z_]+")
 # (an identifier) from matching; `sorry` inside a string literal would, and
 # a tactic has no business containing one.
 _SORRY_RE = re.compile(r"\b(sorry|admit)\b")
+# What to do with a tactic that contains `sorry`/`admit`:
+#   reject  refuse it before Lean sees it (the baseline setting)
+#   allow   send it to Lean and score Lean's answer; the proof-status check
+#           in _apply_tactic still refuses to count a sorry as progress, so
+#           this changes what is measured, not what counts as proved
+SORRY_POLICIES = ("reject", "allow")
 SORRY_TACTIC_MESSAGE = ("rejected before Lean: the tactic contains `sorry`/`admit`, "
                         "which admits the goal instead of proving it and cannot count as progress")
 
@@ -714,6 +720,8 @@ class LeanAgentHarness:
     # A class attribute as well, so a harness built without __init__ (the tests
     # do this) still has one.
     retry_delay: float = DEFAULT_RETRY_DELAY
+    sorry_policy: str = "reject"
+    temperature: Optional[float] = None
 
     def __init__(
         self,
@@ -725,7 +733,14 @@ class LeanAgentHarness:
         echo:          bool = True,
         max_tokens:    Optional[int] = None,
         retry_delay:   float = DEFAULT_RETRY_DELAY,
+        sorry_policy:  str = "reject",
+        temperature:   Optional[float] = None,
     ):
+        if sorry_policy not in SORRY_POLICIES:
+            raise ValueError("sorry_policy must be one of %s" % (SORRY_POLICIES,))
+        self.sorry_policy  = sorry_policy
+        # None leaves sampling temperature at the provider's default.
+        self.temperature   = temperature
         self.project_dir   = project_dir
         self.model         = model
         self.max_steps     = max_steps
@@ -764,7 +779,8 @@ class LeanAgentHarness:
     # Public API
     # ------------------------------------------------------------------
 
-    def prove(self, theorem_statement: str, log_path: Optional[str] = None) -> ProofResult:
+    def prove(self, theorem_statement: str, log_path: Optional[str] = None,
+              meta: Optional[dict] = None) -> ProofResult:
         """
         Attempt to prove *theorem_statement*.
 
@@ -776,10 +792,14 @@ class LeanAgentHarness:
         therefore one LeanServer, whose `import Mathlib` costs minutes -- across
         many theorems while still writing one JSONL per proof.
 
+        *meta* identifies the problem (id, name, tier, domain); it is written
+        into every log event of this proof.
+
         Returns a ProofResult with the outcome and all accumulated stats.
         """
         if log_path is not None:
             self.logger = ProofLogger(log_path, echo=self._echo)
+        self.logger.context = dict(meta or {})
 
         proof_id = self.logger.new_proof_id()
 
@@ -1117,6 +1137,7 @@ class LeanAgentHarness:
         # endpoint answered -- completions, empty-completion retries, and calls
         # it rejected (404, ...). Calls that never reached it are not counted.
         calls = 0
+        sampling = {} if self.temperature is None else {"temperature": self.temperature}
 
         def _create():
             nonlocal calls
@@ -1124,7 +1145,7 @@ class LeanAgentHarness:
                 try:
                     resp = self._client.chat.completions.create(
                         model=self.model, max_tokens=self.max_tokens, messages=messages,
-                        timeout=LLM_CALL_TIMEOUT_SECONDS)
+                        timeout=LLM_CALL_TIMEOUT_SECONDS, **sampling)
                     calls += 1
                     return resp
                 except Exception as exc:
@@ -1222,7 +1243,7 @@ class LeanAgentHarness:
         # "advanced" with no goal left, so every remaining step was spent on
         # "No goals to be solved" (proofs 0008 and 0012 of 20261024_223733).
         # Refuse it here, before it costs a Lean call, and tell the model why.
-        if _SORRY_RE.search(tactic):
+        if self.sorry_policy == "reject" and _SORRY_RE.search(tactic):
             return "rejected", [SORRY_TACTIC_MESSAGE], None, None, 0
 
         # Build the request first: a validation failure here (e.g. an empty

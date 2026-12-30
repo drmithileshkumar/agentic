@@ -29,10 +29,11 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import os
 import sys
 from pathlib import Path
 
-DEFAULT_LOG_BASE = r"C:\lean\logs"
+DEFAULT_LOG_BASE = os.environ.get("LEAN_LOG_DIR") or str(Path(__file__).resolve().parent / "logs")
 
 MAX_STEP = 15                 # x-axis extent of the advanced-rate chart
 CHART_WIDTH = 40              # plot area width, in characters

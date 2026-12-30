@@ -41,13 +41,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Every path derives from this file's location, so the same checkout runs
-# unchanged on the Windows workstation and on the HPC (~/agentic).
-ROOT         = Path(__file__).resolve().parent
-LOG_DIR      = ROOT / "logs"
-ENV_FILE     = ROOT / ".env"
-PROJECT_DIR  = ROOT / "MyMathlibProject"
-CANDIDATES   = ROOT / "MyMathlibProject" / "problems" / "candidates.jsonl"
+# Paths come from harness.paths, shared with run_proofs.py, so the same
+# checkout runs unchanged on the Windows workstation and on the HPC.
+from harness.paths import CANDIDATES, ENV_FILE, LOG_DIR, PROJECT_DIR, ROOT  # noqa: F401
+from harness.problems import SAMPLING_MODES, load_manifest, select
+from harness.run_record import (ALLOW_MISMATCH_FLAG, LeanMismatchError, build_run_config,
+                                enforce_lean_match, write_run_config)
+
 DEFAULT_OUTPUT_DIR = str(LOG_DIR)      # argparse default; LOG_DIR is the Path
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 DEFAULT_MAX_STEPS = 15
@@ -111,34 +111,26 @@ def resolve_provider(model: str) -> tuple[str, str, str]:
              "(expected nvidia/*, meta-llama/* or deepseek*)" % model)
 
 
-def load_candidates(path: str, difficulty: str, limit: int | None) -> list[dict]:
-    """Entries from candidates.jsonl with a full `import Mathlib ... := by sorry` theorem."""
-    p = Path(path)
-    if not p.exists():
-        sys.exit(f"ERROR: candidates.jsonl not found at {path}")
-    tier = TIER_MAP.get(difficulty)   # None for "All"
+def load_candidates(path: str, difficulty: str, limit: int | None,
+                    seed: int = 0, mode: str | None = None) -> list[dict]:
+    """Problems for a run, each with a full `import Mathlib ... := by sorry` theorem.
 
-    out = []
-    with p.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            e = json.loads(line)
-            if tier and e.get("tier") != tier:
-                continue
-            stmt = (e.get("statement") or "").strip()
-            if not stmt:
-                continue
-            out.append({
-                "id":      e.get("id"),
-                "name":    e.get("name") or theorem_name(stmt),
-                "tier":    e.get("tier"),
-                "theorem": f"import Mathlib\n\n{stmt} := by sorry",
-            })
-            if limit is not None and len(out) >= limit:
-                break
-    return out
+    Drawn through harness.problems.select, so the same difficulty, limit and
+    seed give the same theorems as run_proofs.py does.
+    """
+    try:
+        manifest = load_manifest(path)
+    except FileNotFoundError:
+        sys.exit(f"ERROR: candidates.jsonl not found at {path}")
+    tiers = None if difficulty == "All" else [difficulty]
+    chosen = select(manifest, tiers=tiers, limit=limit, seed=seed, mode=mode)
+    return [{
+        "id":      p.id,
+        "name":    p.name or theorem_name(p.statement),
+        "tier":    p.tier,
+        "domain":  p.domain,
+        "theorem": p.theorem,
+    } for p in chosen]
 
 
 def load_phase1_verified(log_dir: str) -> list[dict]:
@@ -258,7 +250,8 @@ def run_phase0(args, run_dir: Path) -> dict:
 
     from harness import BatchRunner
 
-    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit)
+    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit,
+                                 getattr(args, "seed", 0), getattr(args, "sample", None))
     if not candidates:
         sys.exit("No theorems to run. Check the difficulty filter.")
     print(f"Loaded {len(candidates)} theorems")
@@ -280,7 +273,8 @@ def run_phase1(args, run_dir: Path) -> dict:
     from harness import ProofLogger, WholeProofAgent
     from harness.whole_proof_agent import LLMCircuitBreakerError
 
-    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit)
+    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit,
+                                 getattr(args, "seed", 0), getattr(args, "sample", None))
     if not candidates:
         sys.exit("No theorems to run. Check the difficulty filter.")
     print(f"Loaded {len(candidates)} theorems")
@@ -446,7 +440,8 @@ def run_phase6(args, run_dir: Path) -> dict:
     from harness.variant_generator import VARIANT_KINDS, run_variant_experiment
     from harness.whole_proof_agent import LLMCircuitBreakerError
 
-    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit)
+    candidates = load_candidates(CANDIDATES, args.difficulty, args.limit,
+                                 getattr(args, "seed", 0), getattr(args, "sample", None))
     if not candidates:
         sys.exit("No theorems to run. Check the difficulty filter.")
     print(f"Loaded {len(candidates)} theorems")
@@ -546,6 +541,37 @@ def run_phase6(args, run_dir: Path) -> dict:
 # main
 # ---------------------------------------------------------------------------
 
+def build_phase_record(args) -> dict:
+    """The run record for this phase: code, model, settings and problem ids.
+
+    Raises LeanMismatchError if the Lean project does not match the benchmark
+    and --allow-lean-mismatch was not given.
+    """
+    from harness.problems import Problem
+    problems = []
+    if args.phase != 2:          # phase 2 takes its proofs from a phase 1 run
+        for c in load_candidates(CANDIDATES, args.difficulty, args.limit, args.seed, args.sample):
+            problems.append(Problem(id=c["id"], name=c["name"], tier=c["tier"] or "",
+                                    domain=c.get("domain") or "", source="", statement=""))
+    sampling = ({"mode": "phase1_logs", "source": args.phase1_logs, "limit": args.limit}
+                if args.phase == 2 else
+                {"mode": args.sample or ("stratified" if args.difficulty == "All" else "random"),
+                 "seed": args.seed, "limit": args.limit,
+                 "tiers": ["Easy", "Medium", "Hard"] if args.difficulty == "All" else [args.difficulty]})
+    config = build_run_config(
+        experiment      = "run_experiment_phase%d" % args.phase,
+        model           = args.model,
+        provider        = resolve_provider(args.model)[2],
+        settings        = {"max_steps": args.max_steps},
+        project_dir     = PROJECT_DIR,
+        candidates_path = CANDIDATES,
+        problems        = problems,
+        sampling        = sampling,
+    )
+    enforce_lean_match(config, allow=getattr(args, "allow_lean_mismatch", False))
+    return config
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run one phase of the experiment")
     parser.add_argument("--phase", type=int, required=True, choices=[0, 1, 2, 6])
@@ -553,6 +579,14 @@ def parse_args(argv=None):
                         choices=["Easy", "Medium", "Hard", "All"])
     parser.add_argument("--limit", type=int, default=None,
                         help="Max theorems (phases 0/1/6) or verified proofs (phase 2)")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Seed for drawing the theorems (default 0)")
+    parser.add_argument("--sample", type=str, default=None, choices=SAMPLING_MODES,
+                        help="How to draw --limit theorems. Default: random within one "
+                             "tier, stratified across tiers; 'first' is file order")
+    parser.add_argument(ALLOW_MISMATCH_FLAG, action="store_true",
+                        help="Run even if the Lean project's toolchain or Mathlib revision "
+                             "differs from the one benchmark/ pins")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS,
                         help="Tactic budget per proof (Phase 0 only)")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL,
@@ -584,12 +618,23 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
 
+    try:
+        config = build_phase_record(args)
+    except LeanMismatchError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if config["lean"]["mismatch_allowed"]:
+        print("WARNING: running against a Lean project that does not match the "
+              "benchmark. This run is not comparable with the others.", file=sys.stderr)
+
     run_ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_root = Path(args.output_dir)
     out_root.mkdir(parents=True, exist_ok=True)      # LOG_DIR unless --output-dir given
     run_dir = out_root / f"phase{args.phase}_{run_ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
     print(f"Phase {args.phase}  output: {run_dir}")
+
+    write_run_config(run_dir, config)
 
     runner = {0: run_phase0, 1: run_phase1, 2: run_phase2, 6: run_phase6}[args.phase]
     totals = runner(args, run_dir)
