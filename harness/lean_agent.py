@@ -1470,11 +1470,14 @@ class LeanAgentHarness:
         has_errors = _messages_report_failure(result.messages)
         status = str(result.proof_status or "")
 
-        if status == "Completed":
-            return "proved", messages, result.proof_state, None, 1
-
+        # Errors first: `simp [h, no_such_lemma]` can close the goal and still
+        # report the unknown name. Lean rejects a file with such a proof, so
+        # calling it proved would end the attempt without telling the model.
         if has_errors:
             return "error", messages, None, None, 1
+
+        if status == "Completed":
+            return "proved", messages, result.proof_state, None, 1
 
         # The REPL's proof_status is the only place a sorry or a recovered
         # elaboration error shows up when `messages` is empty: "Incomplete:

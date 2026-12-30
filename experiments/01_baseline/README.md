@@ -93,6 +93,9 @@ python experiments/01_baseline/analyze_baseline.py --agreement person1.csv perso
   inside `rw [...]`; it says only "internal exception abortTactic". The harness then
   asks Lean about each name, and adds Lean's answer to what the model sees. Earlier
   runs did not do this, so their counts of invented lemmas are too low.
+- **Older runs.** Harness versions before 0.4.1 could accept a tactic although Lean could
+  not find a name in it. The report warns when a run contains such tactics; do not
+  quote its numbers.
 - **Outdated names** are names declared in Mathlib, Batteries or Lean at v4.9.0,
   v4.16.0 or v4.24.0 and not at v4.33.0-rc1. They were read from the source text, so a
   few are missed, and names from other versions count as invented.

@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import random
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -223,6 +224,17 @@ def same_name_again(attempts):
     return {"same": same, "new": new}
 
 
+def misscored(attempts):
+    """[tactics, proofs] an older harness accepted although Lean could not find a name in them.
+
+    Early harness versions read Lean's "Unknown identifier" as success, and those
+    before 0.4.1 still did when the tactic closed the goal.
+    """
+    bad = [(a, s) for a in attempts for s in a.steps if s["label"] is None
+           and re.search(r"unknown (identifier|constant)", " ".join(map(str, s.get("lean_messages") or [])), re.I)]
+    return [len(bad), len({a.path for a, s in bad if a.proved})]
+
+
 def analyse(attempts):
     use = [a for a in attempts if a.usable]
     groups = by_theorem(use)
@@ -243,6 +255,7 @@ def analyse(attempts):
         "pass_rate_by_source": {s: rate([g for g in groups if g[0].source == s], lambda a: a.proved)
                                 for s in sorted({g[0].source for g in groups if g[0].source})},
         "proved_at_least_once": sum(any(a.proved for a in g) for g in groups),
+        "misscored": misscored(use),
         "steps": len(steps), "failed_steps": len(bad),
         "labels": {k: {"All": sum(s["label"] == k for s in bad),
                        **{name: sum(s["label"] == k for g in tier(code) for a in g for s in a.steps)
@@ -299,6 +312,10 @@ def report(results, pair):
                 f"{r['usable']} usable attempts on {r['theorems']} theorems. Lost: "
                 + (", ".join(f"{k} {v}" for k, v in r["lost"].items()) or "none")
                 + (". By tier: " + ", ".join(f"{k} {v}" for k, v in r["lost_by_tier"].items()) if r["lost"] else "") + ".",
+                *(["", "**Do not quote these numbers.** An older harness accepted %d tactics here although Lean could "
+                   "not find a name in them, and %d of the proofs counted as proved contain one. Invented names are "
+                   "therefore undercounted and the pass rate may be too high." % tuple(r["misscored"])]
+                  if r["misscored"][0] else []),
                 "", "### Main comparison", "", main_text(r["main"]), "",
                 f"Of the invented names that directly follow another, {r['after_invented']['same']} repeat the same name "
                 f"and {r['after_invented']['new']} are new.", "",

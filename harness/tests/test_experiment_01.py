@@ -99,6 +99,14 @@ check("only the unknown one is reported",
 check("nothing is asked when Lean already said it",
       h._hidden_unknown_names("rw [Nat.fake]", 0, ["Unknown constant `Nat.fake`"]) == [])
 
+print("Case 4b: a goal closed with an error is not proved")
+closed = NS(messages=[NS(severity="error", data="Unknown constant `Nat.fake`")], proof_status="Completed",
+            proof_state=1, goals=[], sorries=[])
+h._server = NS(run=lambda cmd, timeout=None: closed)
+check("the model is told, and can go on", h._apply_tactic("simp [h, Nat.fake]", 0)[:2] == ("error", ["Unknown constant `Nat.fake`"]))
+closed.messages = [NS(severity="warning", data="unused variable")]
+check("a warning does not matter", h._apply_tactic("simp", 0)[0] == "proved")
+
 print("Case 5: rate limit")
 now = [0.0]
 limit = run.RateLimiter(3, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
@@ -140,6 +148,16 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a new run is recorded", run.record_run(tmp, a) is None)
     check("the same run continues", run.record_run(tmp, a) is None)
     check("a changed setting is refused", "settings" in (run.record_run(tmp, {**a, "settings": {"x": 2}}) or ""))
+
+    old = Path(tmp) / "old" / "proof_0001.jsonl"
+    old.parent.mkdir()
+    old.write_text("\n".join(json.dumps(e) for e in (
+        {"event": "step", "step": 1, "theorem": "t", **step("Unknown identifier `foo_bar`", "exact foo_bar", "advanced")},
+        {"event": "done", "theorem": "t", "result": "PROVED"})), encoding="utf-8")
+    result = analyze.analyse(analyze.load(old.parent, {}))
+    check("a name Lean could not find, logged as accepted, is noticed", result["misscored"] == [1, 1], result["misscored"])
+    check("and the report says so", "Do not quote" in analyze.report({"old": result}, None))
+    check("a sound run carries no warning", analyze.misscored(attempts) == [0, 0])
 
 print("Case 7: the main comparison")
 check("infrastructure results agree with the harness", analyze.INFRASTRUCTURE == set(INFRASTRUCTURE_RESULTS))
