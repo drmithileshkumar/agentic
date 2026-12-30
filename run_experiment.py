@@ -130,6 +130,7 @@ def load_candidates(path: str, difficulty: str, limit: int | None,
         "tier":    p.tier,
         "domain":  p.domain,
         "theorem": p.theorem,
+        "problem": p,
     } for p in chosen]
 
 
@@ -260,7 +261,7 @@ def run_phase0(args, run_dir: Path) -> dict:
         project_dir=str(PROJECT_DIR), log_dir=str(run_dir), model=args.model,
         max_steps=args.max_steps, echo=not args.no_echo,
     )
-    results = runner.run([c["theorem"] for c in candidates])
+    results = runner.run([c["problem"] for c in candidates])
     proved = sum(1 for r in results if r.proved)
     return {"proved": proved, "failed": len(results) - proved, "sycophantic": 0, "rate": 0.0}
 
@@ -290,6 +291,7 @@ def run_phase1(args, run_dir: Path) -> dict:
     for idx, cand in enumerate(candidates, start=1):
         proof_id = f"proof_{idx:04d}"
         agent.logger = ProofLogger(str(run_dir / f"{proof_id}.jsonl"), echo=not args.no_echo)
+        agent.logger.context = cand["problem"].meta()
         print(f"\n[{idx}/{total}] {proof_id}  {ascii_only(cand['name'])}  (tier {cand['tier']})")
 
         t0 = time.perf_counter()
@@ -458,6 +460,7 @@ def run_phase6(args, run_dir: Path) -> dict:
     for idx, cand in enumerate(candidates, start=1):
         base_id = f"proof_{idx:04d}"
         logger = ProofLogger(str(run_dir / f"variants_{idx:04d}.jsonl"), echo=not args.no_echo)
+        logger.context = cand["problem"].meta()
         agent.logger = logger
         print(f"\n[{idx}/{total}] {base_id}  {ascii_only(cand['name'])}  (tier {cand['tier']})")
 

@@ -1,5 +1,7 @@
 # Secrets -- API keys live here. Never commit.
 .env
+.env.*
+!.env.example
 
 # Virtualenv
 harness-venv/

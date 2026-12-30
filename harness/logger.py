@@ -197,6 +197,7 @@ class ProofLogger:
         result:      str,   # "PROVED" | "FAILED_BUDGET_EXHAUSTED" | "FAILED_ELABORATION"
         total_steps: int,
         generation_mode: str = "tactic_by_tactic",
+        final_check: Optional[dict] = None,
     ) -> None:
         """Log the final summary event for a proof.
 
@@ -211,6 +212,8 @@ class ProofLogger:
             "result":         result,
             "total_steps":    total_steps,
             "generation_mode": generation_mode,
+            # The assembled proof, its axioms and Lean's messages (PROVED path)
+            "final_check":     final_check,
             "total_llm_calls":  self._llm_calls[proof_id],
             "total_lean_calls": self._lean_calls[proof_id],
             "tactic_outcomes":  dict(self._tactic_outcomes[proof_id]),

@@ -52,9 +52,8 @@ from harness.problems import SAMPLING_MODES, Problem, load_manifest, select, tie
 from harness.run_record import (ALLOW_MISMATCH_FLAG, RUN_CONFIG_NAME, LeanMismatchError,
                                 build_run_config, enforce_lean_match, write_run_config)
 
-# Qwen 2.5 over an OpenAI-compatible endpoint. Override per-run with --model, or
-# globally with QWEN_MODEL; see harness/lean_agent.py for the env vars.
-DEFAULT_MODEL      = os.environ.get("QWEN_MODEL", "qwen2.5-72b-instruct")
+# Override per run with --model, or globally with QWEN_MODEL.
+DEFAULT_MODEL      = os.environ.get("QWEN_MODEL") or "nvidia/nemotron-3-ultra-550b-a55b"
 DEFAULT_MAX_STEPS  = 15
 DEFAULT_LIMIT      = 50
 
@@ -73,6 +72,7 @@ DEFAULT_LIMIT      = 50
 
 GROQ_PREFIX   = "groq/"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
 
 def resolve_provider(model: str) -> tuple[str, str]:
@@ -83,7 +83,18 @@ def resolve_provider(model: str) -> tuple[str, str]:
     before BatchRunner is built.
     """
     if not model.startswith(GROQ_PREFIX):
-        return model, "NVIDIA NIM"
+        custom = os.environ.get("QWEN_BASE_URL", "").strip()
+        base = custom or NVIDIA_BASE_URL
+        if "nvidia.com" in base:
+            key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("QWEN_API_KEY")
+        else:
+            key = os.environ.get("QWEN_API_KEY")
+        if not (key or "").strip():
+            print("ERROR: no API key. Add this line to %s:\n    NVIDIA_API_KEY=nvapi-..."
+                  % ENV_FILE, file=sys.stderr)
+            sys.exit(1)
+        os.environ["QWEN_API_KEY"], os.environ["QWEN_BASE_URL"] = key.strip(), base
+        return model, "NVIDIA NIM" if "nvidia.com" in base else base
 
     api_model = model[len(GROQ_PREFIX):]
     key = os.environ.get("GROQ_API_KEY", "").strip()
@@ -166,6 +177,14 @@ def main():
                              "this flag a mismatch stops the run")
     parser.add_argument("--temperature", type=float, default=None,
                         help="Sampling temperature. Default: the provider's default")
+    parser.add_argument("--top-p", type=float, default=None,
+                        help="Nucleus sampling. Default: the provider's default")
+    parser.add_argument("--thinking", choices=["on", "off"], default=None,
+                        help="Nemotron's reasoning mode. Default: the provider's default")
+    parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
+                        help="Continue an interrupted run with its own settings and "
+                             "problems. Finished proofs are kept; proofs cut off or lost "
+                             "to an infrastructure failure are attempted again")
     parser.add_argument("--model",      type=str,  default=DEFAULT_MODEL,
                         help="Model name. Bare names go to QWEN_BASE_URL's provider "
                              "(NVIDIA NIM); prefix with 'groq/' to use Groq instead, "
@@ -194,6 +213,13 @@ def main():
     if args.limit == 0:
         args.limit = None
 
+    previous = None
+    if args.resume:
+        previous = json.loads((Path(args.resume) / RUN_CONFIG_NAME).read_text(encoding="utf-8"))
+        args.like, args.model = args.resume, previous["model"]
+        for name, value in previous["settings"].items():
+            setattr(args, name, value)
+
     # Pick the provider before the harness is built -- it reads its credentials
     # from os.environ at construction time.
     api_model, provider = resolve_provider(args.model)
@@ -201,8 +227,10 @@ def main():
     pin_lean_toolchain(PROJECT_DIR)
 
     # timestamped log directory so runs don't overwrite each other
+    if args.resume and not previous["problem_ids"]:
+        parser.error("an inline --theorem run cannot be resumed")
     run_ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_dir = str(Path(LOG_DIR) / run_ts)
+    log_dir = args.resume or str(Path(LOG_DIR) / run_ts)
 
     if args.theorem:
         theorems, problems, sampling = [args.theorem], [], {"mode": "inline"}
@@ -221,6 +249,8 @@ def main():
             "max_steps":    args.max_steps,
             "max_tokens":   args.max_tokens,
             "temperature":  args.temperature,
+            "top_p":        args.top_p,
+            "thinking":     args.thinking,
             "sorry_policy": args.sorry_policy,
             "retry_delay":  args.retry_delay,
         },
@@ -241,7 +271,21 @@ def main():
     if config["git"]["dirty"]:
         print("WARNING: uncommitted changes in the working tree; this run cannot be "
               "tied to a commit.", file=sys.stderr)
-    print(f"Run record: {write_run_config(log_dir, config)}")
+    if previous is None:
+        print(f"Run record: {write_run_config(log_dir, config)}")
+    else:
+        for what, old, new in (
+            ("harness version", previous["harness_version"], config["harness_version"]),
+            ("problem manifest", previous["manifest"]["sha256"], config["manifest"]["sha256"]),
+            ("Mathlib", previous["lean"]["mathlib_rev"], config["lean"]["mathlib_rev"]),
+            ("Lean toolchain", previous["lean"]["toolchain"], config["lean"]["toolchain"]),
+        ):
+            if old != new:
+                print(f"ERROR: cannot resume, the {what} changed: {old} -> {new}", file=sys.stderr)
+                sys.exit(2)
+        previous.setdefault("resumed", []).append({"at": config["created"], "git": config["git"]})
+        write_run_config(log_dir, previous)
+        print(f"Resuming {log_dir}")
 
     # import here so startup errors are reported cleanly
     from harness import BatchRunner
@@ -256,9 +300,11 @@ def main():
         retry_delay = args.retry_delay,
         sorry_policy = args.sorry_policy,
         temperature  = args.temperature,
+        top_p        = args.top_p,
+        thinking     = None if args.thinking is None else args.thinking == "on",
     )
 
-    results = runner.run(theorems)
+    results = runner.run(theorems, resume=previous is not None)
 
     proved = sum(1 for r in results if r.proved)
     print(f"\nDone. {proved}/{len(results)} proved. Logs at {log_dir}/")

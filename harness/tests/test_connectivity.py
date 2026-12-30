@@ -181,7 +181,7 @@ def run():
     # Each step burns 4 calls inside _get_tactic before returning "".
     result, events, slept, _ = drive([""] * 40, tmp, "case5b", max_steps=10)
     steps = [e for e in events if e["event"] == "step"]
-    check("result is FAILED_LLM_ERROR", result.outcome == "FAILED_LLM_ERROR", result.outcome)
+    check("result is FAILED_EMPTY_RESPONSE", result.outcome == "FAILED_EMPTY_RESPONSE", result.outcome)
     check("aborted at %d steps" % MAX_CONSECUTIVE_LLM_FAILURES,
           len(steps) == MAX_CONSECUTIVE_LLM_FAILURES, len(steps))
     check("empty tactic never reached Lean",

@@ -154,6 +154,14 @@ def read_events(log_path):
             if line.strip()]
 
 
+DETAILS = ("finish_reason", "reasoning_content", "usage", "served_model")
+
+
+def without_details(attempt):
+    """The attempt record minus what the completion says about itself."""
+    return {k: v for k, v in attempt.items() if k not in DETAILS}
+
+
 def drive(llm_script, elab, step_results, tmpdir, name, max_steps=10):
     log_path = Path(tmpdir) / (name + ".jsonl")
     agent = make_agent(llm_script, LeanStub(elab, step_results), log_path, max_steps)
@@ -207,7 +215,7 @@ def run():
     check("tactic is the stripped form -- unchanged behaviour",
           s["tactic"] == "exact Nat.add_comm _ _", repr(s["tactic"]))
     check("retry_attempts has one accepted entry",
-          s["retry_attempts"] == [{"attempt": 1,
+          [without_details(x) for x in s["retry_attempts"]] == [{"attempt": 1,
                                    "raw_response": "  `exact Nat.add_comm _ _`  ",
                                    "extracted_tactic": "exact Nat.add_comm _ _",
                                    "accepted": True}],
@@ -246,12 +254,12 @@ def run():
     s = [e for e in events if e["event"] == "step"][0]
     check("two attempts recorded", len(s["retry_attempts"]) == 2, s["retry_attempts"])
     check("attempt 1 skipped as empty_tactic",
-          s["retry_attempts"][0] == {"attempt": 1, "raw_response": "",
+          without_details(s["retry_attempts"][0]) == {"attempt": 1, "raw_response": "",
                                      "extracted_tactic": "",
                                      "reason_skipped": "empty_tactic"},
           s["retry_attempts"][0])
     check("attempt 2 accepted",
-          s["retry_attempts"][1] == {"attempt": 2, "raw_response": "simp",
+          without_details(s["retry_attempts"][1]) == {"attempt": 2, "raw_response": "simp",
                                      "extracted_tactic": "simp",
                                      "accepted": True},
           s["retry_attempts"][1])

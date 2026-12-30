@@ -18,18 +18,19 @@ and machines can be compared.
 
 ## Setup
 
+You need git, Python 3.10 or newer, and [elan](https://github.com/leanprover/elan),
+which installs the pinned Lean version by itself.
+
 ```bash
-python -m venv harness-venv
-harness-venv/bin/pip install lean-interact openai httpx python-dotenv     # Scripts\pip on Windows
+python3 -m venv harness-venv
+source harness-venv/bin/activate            # Windows: python -m venv, then harness-venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env                        # then put your NVIDIA key in .env
 ```
 
-Put API keys in `.env` at the repository root (never committed):
-
-```
-QWEN_API_KEY=...        # NVIDIA NIM key, used by run_proofs.py
-NVIDIA_API_KEY=...      # same key, used by run_experiment.py
-GROQ_API_KEY=...
-```
+`.env` is ignored by git. The default model is Nemotron 3 Ultra on NVIDIA's API,
+so an NVIDIA key is all that is needed. Every command below assumes the
+environment is activated.
 
 Build the Lean environment once (downloads the Mathlib cache, about 3 GB):
 
@@ -79,6 +80,19 @@ python -u run_proofs.py --difficulty Medium --limit 0 --max-steps 15 --no-echo
 python -u run_proofs.py --like logs/20270105_101500 --model groq/<model> --max-steps 15 --no-echo
 ```
 
+Start with a smoke test, which takes one theorem through the whole pipeline:
+
+```bash
+python -u run_proofs.py --difficulty Easy --limit 1 --max-steps 5
+```
+
+If a run is interrupted, continue it. Finished proofs are kept, and proofs that
+were cut off or lost to an outage are attempted again with the same settings:
+
+```bash
+python -u run_proofs.py --resume logs/20270105_101500
+```
+
 Problems are drawn at random with `--seed` (default 0). The same tiers, limit
 and seed give the same theorems in the same order for every model. Across all
 tiers the draw is stratified, an equal share per tier.
@@ -100,6 +114,18 @@ toolchain and Mathlib revision, the manifest's SHA-256, how the problems were
 drawn, and the ordered list of problem ids. Every event in a proof log carries
 the problem's `problem_id`, `name`, `tier`, `domain` and `source`.
 
+How a proof is scored:
+
+- `PROVED` means the finished proof was assembled into one file, compiled again,
+  and uses only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+  `FAILED_RECHECK` and `FAILED_NONSTANDARD_AXIOM` (`native_decide`, for example)
+  are not proved.
+- `pass_rate` leaves out theorems lost to infrastructure: `FAILED_CONNECTIVITY_OUTAGE`,
+  `FAILED_LLM_ERROR`, `FAILED_ELABORATION` and `FAILED_LEAN_CRASH`. Their number is in
+  `infrastructure_failures`, and `pass_rate_all` counts them as failures.
+- Each model answer is logged with its reasoning text, token counts and
+  `finish_reason`; `length` means the answer was cut off by `--max-tokens`.
+
 Only pool or compare runs whose `harness_version` and manifest `sha256` agree.
 
 ## Settings that change what is measured
@@ -108,6 +134,7 @@ Only pool or compare runs whose `harness_version` and manifest `sha256` agree.
 |---|---|---|
 | `--sorry-policy` | `reject` | `reject` refuses a tactic containing `sorry`/`admit` before Lean sees it. `allow` sends it to Lean and scores Lean's verdict; a proof containing `sorry` is still never counted as proved |
 | `--temperature` | provider default | Sampling temperature for the model |
+| `--top-p`, `--thinking` | provider default | Nucleus sampling, and Nemotron's reasoning mode. Fix these, with `--temperature`, before any run that will be reported |
 | `--max-steps` | 15 | Tactic budget per theorem |
 | `--allow-lean-mismatch` | off | A run stops if the Lean project's toolchain or Mathlib revision differs from the one `benchmark/` pins. This flag runs anyway and marks the run record as not comparable |
 | `--sample` | random / stratified | `first` takes file order and exists only to reproduce runs made before this branch |

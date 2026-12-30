@@ -81,6 +81,7 @@ import openai
 from lean_interact import Command, LeanREPLConfig, LeanServer, LocalProject, ProofStep
 from lean_interact.interface import LeanError
 
+from .lean_env import MathlibEnv
 from .logger import ProofLogger
 
 
@@ -103,7 +104,20 @@ from .logger import ProofLogger
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 TOGETHER_BASE_URL  = "https://api.together.xyz/v1"
 
-DEFAULT_MODEL = os.environ.get("QWEN_MODEL", "qwen2.5-72b-instruct")
+NVIDIA_BASE_URL    = "https://integrate.api.nvidia.com/v1"
+
+DEFAULT_MODEL = os.environ.get("QWEN_MODEL") or "nvidia/nemotron-3-ultra-550b-a55b"
+
+# Axioms every Mathlib proof may use. Anything else -- the axiom behind
+# `native_decide`, for one -- means the kernel did not check the whole proof.
+STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+# Results that say nothing about the model: the network, the API account, the
+# Lean server or the statement failed. They stay out of the pass rate and are
+# attempted again by --resume.
+INFRASTRUCTURE_RESULTS = frozenset({
+    "FAILED_CONNECTIVITY_OUTAGE", "FAILED_LLM_ERROR", "FAILED_ELABORATION", "FAILED_LEAN_CRASH",
+})
 
 # ---------------------------------------------------------------------------
 # Failure budgets
@@ -210,6 +224,11 @@ TACTIC_KEYWORDS = frozenset({
     "linarith", "nlinarith", "field_simp", "push_neg", "contrapose",
     "by_contra", "have", "obtain", "rcases", "ext", "funext", "congr",
     "refine", "left", "right", "trivial", "tauto", "aesop",
+    "by_cases", "specialize", "calc", "show", "change", "subst", "exfalso",
+    "nth_rewrite", "simp_all", "simpa", "norm_cast", "push_cast", "ring_nf",
+    "positivity", "gcongr", "interval_cases", "fin_cases", "split", "unfold",
+    "convert", "suffices", "replace", "generalize", "symm", "rename_i",
+    "erw", "rwa", "dsimp", "revert", "clear", "assumption", "contradiction",
 })
 
 # Trailing punctuation that marks a line as a sentence rather than a tactic.
@@ -325,6 +344,11 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+def _open_brackets(lines: list[str]) -> bool:
+    text = "\n".join(lines)
+    return any(text.count(o) > text.count(c) for o, c in ("()", "[]", "{}", "⟨⟩"))
+
+
 def _tactic_block(entries: list[tuple[int, str]], index: int) -> str:
     """The whole tactic that the line at *index* belongs to.
 
@@ -370,7 +394,10 @@ def _tactic_block(entries: list[tuple[int, str]], index: int) -> str:
 
     block = [entries[head][1]]
     for ind, text in entries[head + 1:]:
-        if ind <= base:
+        # A match arm, a calc step, a combinator or the rest of an open
+        # bracket continues the tactic even at the tactic's own column.
+        if ind <= base and not (ind == base and (
+                text.startswith(("|", "_ ", "<;>")) or _open_brackets(block))):
             break
         block.append(" " * (ind - base) + text)
     return "\n".join(block)
@@ -408,6 +435,8 @@ def _extract_tactic(raw: str) -> str:
         return ""
 
     for index in range(len(entries) - 1, -1, -1):
+        if entries[index][1].startswith(("|", "_ ", "<;>")):
+            continue                      # belongs to a tactic further up
         if _is_tactic_line(entries[index][1]):
             return _tactic_block(entries, index)
     return entries[-1][1]
@@ -468,7 +497,12 @@ def _messages_report_failure(messages) -> bool:
     a false negative, which corrupts the proof state for every later step.
     """
     for message in messages or []:
-        low = str(message).lower()
+        severity = getattr(message, "severity", None)
+        if severity is not None:
+            if severity == "error":
+                return True
+            continue                      # a warning is not a failure
+        low = str(getattr(message, "data", message)).lower()
         if any(keyword in low for keyword in LEAN_FAILURE_KEYWORDS):
             return True
     return False
@@ -628,6 +662,21 @@ def _is_connectivity_error(exc: BaseException) -> bool:
     return False
 
 
+def completion_details(resp) -> dict:
+    """What a completion says about itself, for the log.
+
+    finish_reason "length" marks an answer cut off by max_tokens, and the
+    reasoning text exists nowhere else once the call has returned.
+    """
+    choice = resp.choices[0]
+    return {
+        "finish_reason":     getattr(choice, "finish_reason", None),
+        "reasoning_content": getattr(choice.message, "reasoning_content", None),
+        "usage":             _jsonable(getattr(resp, "usage", None)),
+        "served_model":      getattr(resp, "model", None),
+    }
+
+
 def _tag_call_count(exc: BaseException, count: int) -> None:
     """Record on *exc* how many LLM calls had been issued when it was raised.
 
@@ -722,6 +771,12 @@ class LeanAgentHarness:
     retry_delay: float = DEFAULT_RETRY_DELAY
     sorry_policy: str = "reject"
     temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    thinking: Optional[bool] = None
+    # Off for a harness built without __init__ (tests with a scripted server).
+    recheck: bool = False
+    _env: Optional[MathlibEnv] = None
+    _server_restarted: bool = False
 
     def __init__(
         self,
@@ -735,7 +790,13 @@ class LeanAgentHarness:
         retry_delay:   float = DEFAULT_RETRY_DELAY,
         sorry_policy:  str = "reject",
         temperature:   Optional[float] = None,
+        top_p:         Optional[float] = None,
+        thinking:      Optional[bool] = None,
+        recheck:       bool = True,
     ):
+        self.top_p    = top_p
+        self.thinking = thinking
+        self.recheck  = recheck
         if sorry_policy not in SORRY_POLICIES:
             raise ValueError("sorry_policy must be one of %s" % (SORRY_POLICIES,))
         self.sorry_policy  = sorry_policy
@@ -757,18 +818,19 @@ class LeanAgentHarness:
         project     = LocalProject(directory=project_dir)
         config      = LeanREPLConfig(project=project, verbose=False)
         self._server = LeanServer(config)
+        self._env    = MathlibEnv(self._server)
 
-        # Qwen 2.5 over an OpenAI-compatible endpoint.
-        api_key = os.environ.get("QWEN_API_KEY")
+        # Any OpenAI-compatible endpoint. The default is NVIDIA, so that a key
+        # for it is never sent to another provider by omission.
+        api_key = os.environ.get("QWEN_API_KEY") or os.environ.get("NVIDIA_API_KEY")
         if not api_key:
             raise RuntimeError(
-                "QWEN_API_KEY is not set. Export it before running the harness, "
+                "NVIDIA_API_KEY (or QWEN_API_KEY) is not set. Export it before running the harness, "
                 "e.g. in PowerShell:\n"
                 '    $env:QWEN_API_KEY = "..."\n'
-                "Optionally set QWEN_BASE_URL (default: DashScope) and "
-                "QWEN_MODEL (default: qwen2.5-72b-instruct)."
+                "Optionally set QWEN_BASE_URL (default: NVIDIA) and QWEN_MODEL."
             )
-        base_url = os.environ.get("QWEN_BASE_URL", DASHSCOPE_BASE_URL)
+        base_url = os.environ.get("QWEN_BASE_URL") or NVIDIA_BASE_URL
         self._client = openai.OpenAI(api_key=api_key, base_url=base_url)
 
         # Completion budget depends on the provider -- Groq's free tier counts
@@ -808,10 +870,7 @@ class LeanAgentHarness:
         # batch down with it (the 20260908_183715 run died on theorem 1 of 50,
         # losing summary.json). One bad theorem must cost one theorem.
         try:
-            elab_resp = self._lean_run(
-                Command(cmd=theorem_statement),
-                timeout=LEAN_ELABORATION_TIMEOUT_SECONDS,
-            )
+            elab_resp = self._lean_file(theorem_statement)
         except Exception as exc:
             detail = f"Elaboration failed: {type(exc).__name__}: {exc}"
             # A timeout kills the REPL; bring it back for the next theorem.
@@ -878,6 +937,8 @@ class LeanAgentHarness:
         )
 
         history: list[dict] = []
+        accepted: list[str] = []          # tactics that make up the proof so far
+        self._server_restarted = False
         # Connectivity failures need no counter here: _get_tactic retries them
         # itself, and one that still escapes means the outage outlasted every
         # retry.
@@ -947,10 +1008,10 @@ class LeanAgentHarness:
                     self.logger.error(proof_id, theorem_statement, detail=detail, raw=None)
                     self.logger.done(
                         proof_id, theorem_statement,
-                        result="FAILED_LLM_ERROR", total_steps=step,
+                        result="FAILED_EMPTY_RESPONSE", total_steps=step,
                     )
                     return self._make_result(
-                        proof_id, theorem_statement, "FAILED_LLM_ERROR", step
+                        proof_id, theorem_statement, "FAILED_EMPTY_RESPONSE", step
                     )
                 continue
 
@@ -990,12 +1051,28 @@ class LeanAgentHarness:
             })
 
             if outcome == "proved":
-                self.logger.done(proof_id, theorem_statement, result="PROVED", total_steps=step)
-                return self._make_result(proof_id, theorem_statement, "PROVED", step)
+                verdict, check = self._recheck(theorem_statement, accepted + [tactic])
+                self.logger.done(proof_id, theorem_statement, result=verdict,
+                                 total_steps=step, final_check=check)
+                return self._make_result(proof_id, theorem_statement, verdict, step)
+
+            if self._server_restarted:
+                # The timeout killed the server and every proof state with it.
+                # Without this, each later tactic fails with "Unknown proof
+                # state" and the lost steps are charged to the model.
+                self._server_restarted = False
+                proof_state = self._restore_state(theorem_statement, accepted)
+                if proof_state is None:
+                    detail = "could not rebuild the proof state after a Lean restart"
+                    self.logger.error(proof_id, theorem_statement, detail=detail, raw=None)
+                    self.logger.done(proof_id, theorem_statement,
+                                     result="FAILED_LEAN_CRASH", total_steps=step)
+                    return self._make_result(proof_id, theorem_statement, "FAILED_LEAN_CRASH", step)
 
             # Advance the proof state for the next step
             if new_proof_state and outcome == "advanced":
                 proof_state = new_proof_state
+                accepted.append(tactic)
                 goal_text   = new_goal or goal_text
 
         # ---- 3. Budget exhausted ----------------------------------------
@@ -1019,6 +1096,63 @@ class LeanAgentHarness:
         """
         return self._server.run(cmd, timeout=timeout)
 
+    def _lean_file(self, text: str):
+        """Run a whole file, reusing the one `import Mathlib` when there is one."""
+        if self._env is not None:
+            return self._env.run(text, timeout=LEAN_ELABORATION_TIMEOUT_SECONDS)
+        return self._lean_run(Command(cmd=text), timeout=LEAN_ELABORATION_TIMEOUT_SECONDS)
+
+    def _restore_state(self, theorem: str, accepted: list[str]):
+        """Elaborate *theorem* again and replay *accepted*; None if that fails."""
+        try:
+            resp = self._lean_file(theorem)
+            if isinstance(resp, LeanError) or not resp.sorries:
+                return None
+            state = resp.sorries[0].proof_state
+            for tactic in accepted:
+                result = self._lean_run(ProofStep(tactic=tactic, proof_state=state),
+                                        timeout=LEAN_TACTIC_TIMEOUT_SECONDS)
+                if isinstance(result, LeanError) or _messages_report_failure(result.messages):
+                    return None
+                state = result.proof_state
+            return state
+        except Exception:
+            self._ensure_server_alive()
+            return None
+
+    def _recheck(self, theorem: str, tactics: list[str]) -> tuple[str, Optional[dict]]:
+        """Compile the finished proof as one file and list its axioms.
+
+        The step-by-step verdict comes from the REPL's own bookkeeping. This is
+        the independent check behind every PROVED: the assembled proof must
+        compile with no error and no sorry, and use only STANDARD_AXIOMS.
+        """
+        if not self.recheck:
+            return "PROVED", None
+        from .whole_proof_agent import _reconstruct, _strip_sorry
+        names = re.findall(r"\b(?:theorem|lemma)\s+(\S+)", theorem)
+        text = _reconstruct(_strip_sorry(theorem), "\n".join(tactics))
+        if names:
+            text += f"\n\n#print axioms {names[-1]}"
+        check: dict = {"proof": text, "axioms": None, "messages": []}
+        try:
+            resp = self._lean_file(text)
+        except Exception as exc:
+            self._ensure_server_alive()
+            check["messages"] = [f"{type(exc).__name__}: {exc}"]
+            return "FAILED_LEAN_CRASH", check
+        if isinstance(resp, LeanError):
+            check["messages"] = [resp.message]
+            return "FAILED_RECHECK", check
+        check["messages"] = [f"{m.severity}: {m.data}" for m in resp.messages or []]
+        if resp.sorries or _messages_report_failure(resp.messages):
+            return "FAILED_RECHECK", check
+        listed = re.search(r"depends on axioms: \[(.*?)\]", " ".join(check["messages"]), re.DOTALL)
+        check["axioms"] = [a.strip() for a in listed.group(1).split(",")] if listed else []
+        if set(check["axioms"]) - STANDARD_AXIOMS:
+            return "FAILED_NONSTANDARD_AXIOM", check
+        return "PROVED", check
+
     def _ensure_server_alive(self) -> bool:
         """Restart the REPL if a timeout killed it. True if it is usable.
 
@@ -1037,6 +1171,9 @@ class LeanAgentHarness:
             pass
         try:
             server.restart()
+            self._server_restarted = True
+            if self._env is not None:
+                self._env.forget()
             return True
         except Exception:
             return False
@@ -1137,7 +1274,13 @@ class LeanAgentHarness:
         # endpoint answered -- completions, empty-completion retries, and calls
         # it rejected (404, ...). Calls that never reached it are not counted.
         calls = 0
-        sampling = {} if self.temperature is None else {"temperature": self.temperature}
+        sampling: dict = {}
+        if self.temperature is not None:
+            sampling["temperature"] = self.temperature
+        if self.top_p is not None:
+            sampling["top_p"] = self.top_p
+        if self.thinking is not None:
+            sampling["extra_body"] = {"chat_template_kwargs": {"enable_thinking": self.thinking}}
 
         def _create():
             nonlocal calls
@@ -1195,6 +1338,7 @@ class LeanAgentHarness:
                 "raw_response":     raw_text,
                 "extracted_tactic": tactic,
             }
+            attempt_record.update(completion_details(resp))
             if getattr(resp, "salvaged", False):
                 # Recovered from a provider error body, not a real completion.
                 # Recorded so the log never implies the API answered normally.
@@ -1271,7 +1415,7 @@ class LeanAgentHarness:
             return "error", [result.message], None, None, 1
 
         messages = [m.data for m in result.messages] if result.messages else []
-        has_errors = _messages_report_failure(messages)
+        has_errors = _messages_report_failure(result.messages)
         status = str(result.proof_status or "")
 
         if status == "Completed":

@@ -233,9 +233,9 @@ def main():
           [(t, m["problem_id"]) for t, m in seen] == [(p.theorem, p.id) for p in problems])
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     check("summary has per-tier pass rates",
-          summary["by_tier"] == {"E": {"attempted": 2, "proved": 2, "pass_rate": 1.0},
-                                 "M": {"attempted": 2, "proved": 0, "pass_rate": 0.0},
-                                 "H": {"attempted": 2, "proved": 0, "pass_rate": 0.0}})
+          summary["by_tier"] == {"E": {"attempted": 2, "proved": 2, "infrastructure_failures": 0, "pass_rate": 1.0},
+                                 "M": {"attempted": 2, "proved": 0, "infrastructure_failures": 0, "pass_rate": 0.0},
+                                 "H": {"attempted": 2, "proved": 0, "infrastructure_failures": 0, "pass_rate": 0.0}})
     check("per-proof rows carry tier and problem id",
           [(r["tier"], r["problem_id"]) for r in summary["per_proof"]] == [(p.tier, p.id) for p in problems])
 

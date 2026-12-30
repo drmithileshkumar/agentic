@@ -24,7 +24,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .lean_agent import DEFAULT_MODEL, DEFAULT_RETRY_DELAY, LeanAgentHarness, ProofResult
+from .lean_agent import (DEFAULT_MODEL, DEFAULT_RETRY_DELAY, INFRASTRUCTURE_RESULTS,
+                         LeanAgentHarness, ProofResult)
 from .problems import TIER_ORDER, Problem
 
 
@@ -37,6 +38,40 @@ from .problems import TIER_ORDER, Problem
 # in ~1s -- theorems that were never attempted in any meaningful sense and are
 # now unusable without a full re-run. Stopping early leaves them intact.
 MAX_CONSECUTIVE_PROOF_LLM_FAILURES = 5
+
+
+def load_finished(path: Path) -> ProofResult | None:
+    """The result logged in *path*, or None if it must be attempted (again).
+
+    A proof cut off mid-way has no done event, and one that ended on an
+    infrastructure failure says nothing about the model; both are re-run.
+    """
+    done = None
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue                  # a line cut off by a crash
+            if event.get("event") == "done":
+                done = event
+    except OSError:
+        return None
+    if done is None or done["result"] in INFRASTRUCTURE_RESULTS:
+        return None
+    return ProofResult(
+        proof_id=done["proof_id"], theorem=done["theorem"], outcome=done["result"],
+        total_steps=done["total_steps"], llm_calls=done["total_llm_calls"],
+        lean_calls=done["total_lean_calls"], tactic_outcomes=done["tactic_outcomes"],
+        tactics_used=done["tactics_used"])
+
+
+def set_aside(path: Path) -> None:
+    """Keep an unusable attempt under a name the analysis scripts do not read."""
+    k = 1
+    while (target := path.with_name(f"superseded_{path.stem}_{k}.jsonl")).exists():
+        k += 1
+    path.rename(target)
 
 
 class BatchRunner:
@@ -70,7 +105,11 @@ class BatchRunner:
         retry_delay: float = DEFAULT_RETRY_DELAY,
         sorry_policy: str = "reject",
         temperature: float | None = None,
+        top_p: float | None = None,
+        thinking: bool | None = None,
     ):
+        self.top_p        = top_p
+        self.thinking     = thinking
         self.sorry_policy = sorry_policy
         self.temperature  = temperature
         # Problem metadata per attempted theorem, aligned with the results
@@ -89,7 +128,7 @@ class BatchRunner:
 
     # ------------------------------------------------------------------
 
-    def run(self, theorems: list[str | Problem]) -> list[ProofResult]:
+    def run(self, theorems: list[str | Problem], resume: bool = False) -> list[ProofResult]:
         """
         Attempt each theorem in *theorems* in order.
 
@@ -127,6 +166,8 @@ class BatchRunner:
             retry_delay = self.retry_delay,
             sorry_policy = self.sorry_policy,
             temperature  = self.temperature,
+            top_p        = self.top_p,
+            thinking     = self.thinking,
         )
         print(f"Lean server ready in {time.perf_counter() - t_boot:.1f}s\n")
 
@@ -141,6 +182,13 @@ class BatchRunner:
             else:
                 theorem, meta = item, None
             log_path = self.log_dir / f"proof_{idx:04d}.jsonl"
+            if resume and log_path.exists():
+                finished = load_finished(log_path)
+                if finished is not None:
+                    results.append(finished)
+                    self._metas.append(meta)
+                    continue
+                set_aside(log_path)
             print(f"\n[{idx}/{total}] Starting proof {idx:04d}")
             print(f"  theorem: {theorem[:80]}{'...' if len(theorem) > 80 else ''}")
 
@@ -158,7 +206,11 @@ class BatchRunner:
                   f"llm={result.llm_calls}  lean={result.lean_calls}  "
                   f"time={elapsed:.1f}s")
 
-            if result.outcome == "FAILED_LLM_ERROR":
+            # Written after every proof, so a killed run still has a summary.
+            self.save_summary(results, quiet=True)
+
+            if result.outcome in ("FAILED_LLM_ERROR", "FAILED_CONNECTIVITY_OUTAGE",
+                                  "FAILED_LEAN_CRASH"):
                 consecutive_llm_failures += 1
             else:
                 consecutive_llm_failures = 0
@@ -166,12 +218,12 @@ class BatchRunner:
             if consecutive_llm_failures >= MAX_CONSECUTIVE_PROOF_LLM_FAILURES:
                 skipped = total - idx
                 print(f"\n{'='*60}")
-                print(f"Batch aborted: {consecutive_llm_failures} consecutive LLM "
-                      f"failures -- endpoint likely down")
+                print(f"Batch aborted: {consecutive_llm_failures} consecutive "
+                      f"infrastructure failures -- endpoint or Lean likely down")
                 print(f"  Stopped after proof {idx:04d} of {total}. "
                       f"{skipped} theorem(s) not attempted.")
-                print(f"  Re-run once the endpoint recovers; the untouched "
-                      f"theorems are still usable.")
+                print(f"  Once it recovers, continue with: "
+                      f"python run_proofs.py --resume {self.log_dir}")
                 print(f"{'='*60}")
                 break
 
@@ -201,6 +253,9 @@ class BatchRunner:
         print(f"{'='*60}")
         print(f"  Proved:                {proved}/{total} ({100*proved//total if total else 0}%)")
         print(f"  Failed:                {failed}")
+        lost = sum(1 for r in results if r.outcome in INFRASTRUCTURE_RESULTS)
+        if lost:
+            print(f"    of which infrastructure, not counted in pass_rate: {lost}")
         print(f"  Avg steps/proof:       {avg_steps:.1f}")
         print(f"  Avg lean calls/step:   {avg_lean_norm:.2f}")
         print(f"  Avg llm  calls/step:   {avg_llm_norm:.2f}")
@@ -220,14 +275,17 @@ class BatchRunner:
                         if (self._meta_for(i) or {}).get("tier") == tier]
             if outcomes:
                 proved = sum(1 for r in outcomes if r.proved)
+                usable = sum(1 for r in outcomes if r.outcome not in INFRASTRUCTURE_RESULTS)
                 out[tier] = {"attempted": len(outcomes), "proved": proved,
-                             "pass_rate": proved / len(outcomes)}
+                             "infrastructure_failures": len(outcomes) - usable,
+                             "pass_rate": proved / usable if usable else None}
         return out
 
-    def save_summary(self, results: list[ProofResult]) -> Path:
+    def save_summary(self, results: list[ProofResult], quiet: bool = False) -> Path:
         """Write a machine-readable summary.json to log_dir."""
         total  = len(results)
         proved = sum(1 for r in results if r.proved)
+        usable = sum(1 for r in results if r.outcome not in INFRASTRUCTURE_RESULTS)
 
         all_outcomes: dict[str, int] = defaultdict(int)
         for r in results:
@@ -241,7 +299,11 @@ class BatchRunner:
             "total_theorems":     total,
             "proved":             proved,
             "failed":             total - proved,
-            "pass_rate":          proved / total if total else 0,
+            # Over theorems the model really attempted; the other rate counts
+            # infrastructure failures as failures.
+            "infrastructure_failures": total - usable,
+            "pass_rate":          proved / usable if usable else None,
+            "pass_rate_all":      proved / total if total else None,
             "avg_steps":          sum(r.total_steps for r in results) / total if total else 0,
             "avg_lean_per_step":  sum(r.lean_calls_per_step for r in results) / total if total else 0,
             "avg_llm_per_step":   sum(r.llm_calls_per_step  for r in results) / total if total else 0,
@@ -266,5 +328,6 @@ class BatchRunner:
 
         out = self.log_dir / "summary.json"
         out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"Summary written to {out}")
+        if not quiet:
+            print(f"Summary written to {out}")
         return out

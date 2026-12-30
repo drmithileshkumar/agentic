@@ -111,9 +111,9 @@ def run():
     check("ran every theorem -- no abort", fake.attempted == len(outcomes),
           fake.attempted)
 
-    print("Case 3b: every non-LLM outcome resets the streak")
+    print("Case 3b: every outcome in which the endpoint answered resets the streak")
     for resetter in ("PROVED", "FAILED_BUDGET_EXHAUSTED", "FAILED_ELABORATION",
-                     "FAILED_CONNECTIVITY_OUTAGE"):
+                     "FAILED_EMPTY_RESPONSE"):
         outcomes = ["FAILED_LLM_ERROR"] * (N - 1) + [resetter] + ["FAILED_LLM_ERROR"] * (N - 1)
         _, fake, _ = run_batch(outcomes, tmpdir=tmp)
         check("%s resets the streak" % resetter,

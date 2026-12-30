@@ -8,8 +8,8 @@ Classification is first-match-wins, in this order:
     1. NO_PROGRESS_LOOP        last 3 steps all outcome == "no_progress"
     2. ERROR_LOOP              identical lean_messages[0] across the last 3
                                steps that produced any message
-    3. HALLUCINATED_LEMMA      "unknown identifier" in a step's messages while
-                               the tactic names a capitalised non-stdlib symbol
+    3. HALLUCINATED_LEMMA      Lean cannot find a name that reads as a library
+                               lemma ("Unknown constant", "Unknown identifier")
     4. SYNTAX_ERROR_LOOP       3+ steps whose messages mention "expected" or
                                "parse error"
     5. BUDGET_EXHAUSTION_MIXED none of the above
@@ -195,6 +195,26 @@ def names_a_hallucinated_symbol(tactic: object) -> list[str]:
     return found
 
 
+# Lean 4.33 reports a missing lemma as "Unknown constant `Nat.foo`" or
+# "Unknown identifier `foo`", and names it in backticks.
+_UNKNOWN_NAME_RE = re.compile(r"unknown (?:identifier|constant) [`'‘]([^`'’]+)[`'’]", re.IGNORECASE)
+
+
+def invented_names(step: dict) -> list[str]:
+    """Names Lean could not find that read as library lemmas.
+
+    Lean's own message decides, not the shape of the tactic. A dotted name
+    counts. An undotted one counts if it has an underscore and is not
+    hypothesis-like (`h_1`, `hx_pos`), so a wrong local name is not a lemma.
+    """
+    found = []
+    for name in _UNKNOWN_NAME_RE.findall(" ".join(_messages(step))):
+        local = re.match(r"^(h|ih|this)[^_.]{0,2}(_|$)", name)
+        if ("." in name or "_" in name or name[:1].isupper()) and not local:
+            found.append(name)
+    return found
+
+
 def classify(proof: Proof) -> tuple[str, list[dict]]:
     """Return (mode, evidence steps) for a failed *proof*."""
     steps = proof.steps
@@ -216,8 +236,7 @@ def classify(proof: Proof) -> tuple[str, list[dict]]:
     # 3. HALLUCINATED_LEMMA -- an unknown identifier the model appears to have
     #    invented, as opposed to a stdlib name used wrongly.
     hallucinated = [s for s in steps
-                    if "unknown identifier" in _joined(s)
-                    and names_a_hallucinated_symbol(s.get("tactic"))]
+                    if invented_names(s)]
     if hallucinated:
         return "HALLUCINATED_LEMMA", hallucinated[:3]
 

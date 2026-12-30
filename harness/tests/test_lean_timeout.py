@@ -173,6 +173,7 @@ def run():
     srv = RecordingServer([
         proved_elab(),
         lean_timeout(),                                        # tactic times out
+        proved_elab(),                                         # theorem elaborated again
         FakeStepResult(proof_status="Completed", proof_state=PS_NEW),
     ])
     a = agent_with_server(srv, tmp, "case4", script=["simp", "rfl"], max_steps=3)

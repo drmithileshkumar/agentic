@@ -15,7 +15,7 @@ Modules:
 """
 # Bump when a change alters how a proof attempt is driven or scored, so that
 # runs on either side of the change are never pooled by accident.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .lean_agent import LeanAgentHarness, ProofResult
 from .logger import ProofLogger
